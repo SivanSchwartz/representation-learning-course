@@ -40,6 +40,30 @@ def build_simclr_transform():
     )
 
 
+# mean and std of each color channel, measured on our 90k training images
+TINY_MEAN = (0.4803, 0.4482, 0.3976)
+TINY_STD = (0.2765, 0.2689, 0.2816)
+
+
+def build_tiny_imagenet_transforms():
+    train_transform = v2.Compose(
+        [
+            v2.ToImage(),
+            v2.ToDtype(torch.float32, scale=True),
+            v2.RandomHorizontalFlip(p=0.5),
+            v2.Normalize(TINY_MEAN, TINY_STD),
+        ]
+    )
+    eval_transform = v2.Compose(
+        [
+            v2.ToImage(),
+            v2.ToDtype(torch.float32, scale=True),
+            v2.Normalize(TINY_MEAN, TINY_STD),
+        ]
+    )
+    return train_transform, eval_transform
+
+
 def build_mnist_transforms():
     train_transform = v2.Compose(
         [
