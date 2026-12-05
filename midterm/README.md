@@ -64,6 +64,17 @@ experiments that already have results, so they can be stopped and started again.
 | `results/<run>.json` | every number the run produced, with its hyperparameters |
 | `results/part_a_results_summary.json` | all results in one file |
 | `figures/` | the figures of the report |
-| `tb_logs/<run>/` | TensorBoard curves: `tensorboard --logdir tb_logs` |
+| `tb_logs/<run>/` | TensorBoard curves (not committed, see the link below) |
 | `encoders/<run>.pt` | the trained encoders (not committed) |
 | `dataset/` | the data (not committed) |
+
+## TensorBoard logs
+
+The logs of all runs are too big for the repository (about 500 MB), so they are shared as one file:
+[tb_logs on Google Drive](https://drive.google.com/file/d/1fje3I7Dys6z2OmxAWEHoMbfApOBTfGKA/view?usp=drive_link)
+
+Download it, unpack it inside `midterm/` so the folder is `midterm/tb_logs/`, and run:
+
+```bash
+tensorboard --logdir tb_logs
+```

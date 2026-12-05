@@ -3,6 +3,7 @@ __pycache__/
 
 dataset/
 tb_logs/
+tb_logs.zip
 *.ckpt
 *.pt
 
