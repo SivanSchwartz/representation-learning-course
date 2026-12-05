@@ -11,8 +11,8 @@ from losses import nt_xent_loss, triplet_loss
 class NN(pl.LightningModule):
     """Supervised ResNet-18. Encoder and classification head are trained together.
 
-    This is the previous model: pretrain on MNIST, or train from scratch on
-    Fashion-MNIST. Cross-entropy on the labels. Nothing is loaded or frozen.
+    A bigger architecture trained from scratch on Tiny-ImageNet.
+    Cross-entropy on the labels. Nothing is loaded or frozen.
     """
 
     def __init__(self, learning_rate, num_classes):
@@ -21,11 +21,9 @@ class NN(pl.LightningModule):
         self.lr = learning_rate
 
         # Encoder f_theta: a standard ResNet-18, random init (no downloaded weights).
+        # Its first layer already expects 3 RGB channels, so it fits our images as is.
         self.encoder = torchvision.models.resnet18(weights=None)
-        # The stock layer expects 3 RGB channels.
-        self.encoder.conv1 = nn.Conv2d(1, 64, kernel_size=7, stride=2, padding=3, bias=False)  # [B, 1, 28, 28] -> [B, 64, 14, 14]
         num_features = self.encoder.fc.in_features  # 512
-        # Remaining ResNet-18 blocks: [B, 64, 14, 14] -> [B, 512].
         # Identity drops ResNet's own 1000-way layer, so the encoder output is z.
         self.encoder.fc = nn.Identity()
 
@@ -34,9 +32,11 @@ class NN(pl.LightningModule):
         self.loss_fn = nn.CrossEntropyLoss()
         self.accuracy = torchmetrics.Accuracy(task="multiclass", num_classes=num_classes)
         self.f1_score = torchmetrics.F1Score(task="multiclass", num_classes=num_classes)
+        # top-5: correct if the true label is among the 5 highest scores
+        self.top5_accuracy = torchmetrics.Accuracy(task="multiclass", num_classes=num_classes, top_k=5)
 
     def forward(self, x):
-        z = self.encoder(x)  # [B, 1, 28, 28] -> [B, 512]
+        z = self.encoder(x)  # [B, 3, 64, 64] -> [B, 512]
         return self.head(z)  # [B, 512] -> [B, num_classes]
 
     def training_step(self, batch, batch_idx):
@@ -56,7 +56,7 @@ class NN(pl.LightningModule):
         x, y = batch
         if batch_idx % 100 == 0:
             x = x[:8]
-            grid = torchvision.utils.make_grid(x.view(-1, 1, 28, 28))
+            grid = torchvision.utils.make_grid(x, normalize=True)  # rescale to 0..1 for display
             self.logger.experiment.add_image("train_images", grid, self.global_step)
 
         return {"loss": loss, "scores": scores, "y": y}
@@ -64,8 +64,9 @@ class NN(pl.LightningModule):
     def validation_step(self, batch, batch_idx):
         loss, scores, y = self._common_step(batch, batch_idx)
         accuracy = self.accuracy(scores, y)
+        top5_accuracy = self.top5_accuracy(scores, y)
         self.log_dict(
-            {"val_loss": loss, "val_accuracy": accuracy},
+            {"val_loss": loss, "val_accuracy": accuracy, "val_top5_accuracy": top5_accuracy},
             on_step=False, on_epoch=True, prog_bar=True,
         )
         return loss
@@ -73,14 +74,15 @@ class NN(pl.LightningModule):
     def test_step(self, batch, batch_idx):
         loss, scores, y = self._common_step(batch, batch_idx)
         accuracy = self.accuracy(scores, y)
+        top5_accuracy = self.top5_accuracy(scores, y)
         self.log_dict(
-            {"test_loss": loss, "test_accuracy": accuracy},
+            {"test_loss": loss, "test_accuracy": accuracy, "test_top5_accuracy": top5_accuracy},
             on_step=False, on_epoch=True,
         )
         return loss
 
     def _common_step(self, batch, batch_idx):
-        x, y = batch  # x: [B, 1, 28, 28] - a CNN keeps the image shape (no flattening)
+        x, y = batch  # x: [B, 3, 64, 64] - a CNN keeps the image shape (no flattening)
         outputs = self.forward(x)
         loss = self.loss_fn(outputs, y)
         return loss, outputs, y
@@ -95,56 +97,69 @@ class NN(pl.LightningModule):
         return optim.Adam(self.parameters(), lr=self.lr)
 
 
+def build_encoder(latent_dim):
+    """f_theta: the small conv encoder from lec4, sized for 64x64 RGB images.
+
+    Two stride-2 convolutions halve the image twice (64 -> 32 -> 16). Channels go
+    3 -> 32 -> 64. A linear layer then compresses 64*16*16 numbers into h.
+    Every encoder-based model calls this, so a saved encoder file loads in all of them.
+    """
+    return nn.Sequential(
+        nn.Conv2d(3, 32, kernel_size=3, stride=2, padding=1),  # [B, 3, 64, 64] -> [B, 32, 32, 32]
+        nn.ReLU(),  # [B, 32, 32, 32] -> [B, 32, 32, 32]
+        nn.Conv2d(32, 64, kernel_size=3, stride=2, padding=1),  # [B, 32, 32, 32] -> [B, 64, 16, 16]
+        nn.ReLU(),  # [B, 64, 16, 16] -> [B, 64, 16, 16]
+        nn.Flatten(),  # [B, 64, 16, 16] -> [B, 16384]
+        nn.Linear(64 * 16 * 16, latent_dim),  # [B, 16384] -> [B, latent_dim]
+    )
+
+
 class AutoEncoder(pl.LightningModule):
-    """Convolutional autoencoder. Encoder and decoder are defined in this class.
+    """Denoising convolutional autoencoder (DAE).
 
-    Two stride-2 convolutions halve a 28x28 image twice (28 -> 14 -> 7). A 3x3
-    kernel with padding 1 does that exactly, so no separate pooling layer is needed.
-    Channels go 1 -> 32 -> 64: each time the map shrinks, it gets wider, which is
-    the usual way to keep some capacity. A linear layer then compresses 64*7*7
-    numbers into a short vector z. That vector is the bottleneck, and it is also
-    what a later linear classifier can read.
+    The encoder is build_encoder. Its output h is the bottleneck, and it is the
+    representation we evaluate later (k-NN, linear probe, finetune).
 
-    The decoder is the mirror image. A linear layer expands z back to 64x7x7, and
-    two transposed convolutions invert the two stride-2 convolutions (7 -> 14 -> 28).
-    output_padding=1 is what makes those sizes land on 14 and 28 rather than 13 and 27.
-    Sigmoid keeps every pixel in [0, 1], which is the range ToTensor produces.
-    The loss is mean squared error between the input and that reconstruction.
+    The decoder is the mirror image. A linear layer expands h back to 64x16x16, and
+    two transposed convolutions invert the two stride-2 convolutions (16 -> 32 -> 64).
+    output_padding=1 is what makes those sizes land on 32 and 64 rather than 31 and 63.
+    There is no Sigmoid at the end: our images are normalized, so pixels can be negative.
+
+    Denoising: in training the encoder sees the image plus gaussian noise, and the
+    loss compares the reconstruction with the CLEAN image. To remove the noise the
+    encoder has to learn what images look like, not just copy pixels.
+    noise_std=0 turns the noise off. That is a plain autoencoder, our baseline.
     """
 
-    def __init__(self, learning_rate, latent_dim):
+    def __init__(self, learning_rate, latent_dim, noise_std):
         super().__init__()
         self.save_hyperparameters()
         self.lr = learning_rate
+        self.noise_std = noise_std
 
-        self.encoder = nn.Sequential(
-            nn.Conv2d(1, 32, kernel_size=3, stride=2, padding=1),  # [B, 1, 28, 28] -> [B, 32, 14, 14]
-            nn.ReLU(),  # [B, 32, 14, 14] -> [B, 32, 14, 14]
-            nn.Conv2d(32, 64, kernel_size=3, stride=2, padding=1),  # [B, 32, 14, 14] -> [B, 64, 7, 7]
-            nn.ReLU(),  # [B, 64, 7, 7] -> [B, 64, 7, 7]
-            nn.Flatten(),  # [B, 64, 7, 7] -> [B, 3136]
-            nn.Linear(64 * 7 * 7, latent_dim),  # [B, 3136] -> [B, latent_dim]
-        )
+        self.encoder = build_encoder(latent_dim)
         self.decoder = nn.Sequential(
-            nn.Linear(latent_dim, 64 * 7 * 7),  # [B, latent_dim] -> [B, 3136]
-            nn.ReLU(),  # [B, 3136] -> [B, 3136]
-            nn.Unflatten(1, (64, 7, 7)),  # [B, 3136] -> [B, 64, 7, 7]
-            nn.ConvTranspose2d(64, 32, kernel_size=3, stride=2, padding=1, output_padding=1),  # [B, 64, 7, 7] -> [B, 32, 14, 14]
-            nn.ReLU(),  # [B, 32, 14, 14] -> [B, 32, 14, 14]
-            nn.ConvTranspose2d(32, 1, kernel_size=3, stride=2, padding=1, output_padding=1),  # [B, 32, 14, 14] -> [B, 1, 28, 28]
-            nn.Sigmoid(),  # [B, 1, 28, 28] -> [B, 1, 28, 28], values in (0, 1)
+            nn.Linear(latent_dim, 64 * 16 * 16),  # [B, latent_dim] -> [B, 16384]
+            nn.ReLU(),  # [B, 16384] -> [B, 16384]
+            nn.Unflatten(1, (64, 16, 16)),  # [B, 16384] -> [B, 64, 16, 16]
+            nn.ConvTranspose2d(64, 32, kernel_size=3, stride=2, padding=1, output_padding=1),  # [B, 64, 16, 16] -> [B, 32, 32, 32]
+            nn.ReLU(),  # [B, 32, 32, 32] -> [B, 32, 32, 32]
+            nn.ConvTranspose2d(32, 3, kernel_size=3, stride=2, padding=1, output_padding=1),  # [B, 32, 32, 32] -> [B, 3, 64, 64]
         )
         self.loss_fn = nn.MSELoss()
 
     def forward(self, x):
-        z = self.encoder(x)     # [B, 1, 28, 28] -> [B, latent_dim]
-        return self.decoder(z)  # [B, latent_dim] -> [B, 1, 28, 28]
+        z = self.encoder(x)     # [B, 3, 64, 64] -> [B, latent_dim]
+        return self.decoder(z)  # [B, latent_dim] -> [B, 3, 64, 64]
 
     def training_step(self, batch, batch_idx):
-        loss, recon, x = self._common_step(batch)
+        x, _ = batch  # x: [B, 3, 64, 64]; the label is unused
+        noisy = x + self.noise_std * torch.randn_like(x)  # the corrupted image
+        recon = self.forward(noisy)
+        loss = self.loss_fn(recon, x)  # compare with the clean image, not the noisy one
         self.log("train_loss", loss, on_step=True, on_epoch=True, prog_bar=True)
         if batch_idx == 0:
-            self._log_reconstructions(x, recon, "train_reconstructions")
+            self._log_reconstructions(noisy, recon, "train_reconstructions")
         return loss
 
     def validation_step(self, batch, batch_idx):
@@ -162,7 +177,9 @@ class AutoEncoder(pl.LightningModule):
         return loss
 
     def _common_step(self, batch):
-        x, _ = batch  # x: [B, 1, 28, 28]; the label is unused
+        # Val and test get the clean image, with no noise. That way the reconstruction
+        # error means the same thing for every noise_std, and we can compare runs.
+        x, _ = batch  # x: [B, 3, 64, 64]; the label is unused
         recon = self.forward(x)
         loss = self.loss_fn(recon, x)
         return loss, recon, x
@@ -173,7 +190,8 @@ class AutoEncoder(pl.LightningModule):
             return
         n = min(8, x.size(0))
         images = torch.cat([x[:n], recon[:n]]).detach().float().cpu()
-        grid = torchvision.utils.make_grid(images, nrow=n)
+        # normalize=True rescales the grid to 0..1, because our images are normalized
+        grid = torchvision.utils.make_grid(images, nrow=n, normalize=True)
         self.logger.experiment.add_image(tag, grid, self.global_step)
 
     def configure_optimizers(self):
@@ -183,7 +201,7 @@ class AutoEncoder(pl.LightningModule):
 class EncoderClassifier(pl.LightningModule):
     """Pretrained encoder plus a new linear head. Used for linear probe and finetune.
 
-    The encoder layers match AutoEncoder.encoder. encoder_path is loaded here,
+    The encoder is build_encoder, as in AutoEncoder. encoder_path is loaded here,
     so the head is the only part that starts from random weights.
     freeze_encoder=True trains only the head. False trains the encoder and the head.
     """
@@ -194,15 +212,7 @@ class EncoderClassifier(pl.LightningModule):
         self.lr = learning_rate
         self.freeze_encoder = freeze_encoder
 
-        # Same layers, same order as AutoEncoder.encoder.
-        self.encoder = nn.Sequential(
-            nn.Conv2d(1, 32, kernel_size=3, stride=2, padding=1),  # [B, 1, 28, 28] -> [B, 32, 14, 14]
-            nn.ReLU(),  # [B, 32, 14, 14] -> [B, 32, 14, 14]
-            nn.Conv2d(32, 64, kernel_size=3, stride=2, padding=1),  # [B, 32, 14, 14] -> [B, 64, 7, 7]
-            nn.ReLU(),  # [B, 64, 7, 7] -> [B, 64, 7, 7]
-            nn.Flatten(),  # [B, 64, 7, 7] -> [B, 3136]
-            nn.Linear(64 * 7 * 7, latent_dim),  # [B, 3136] -> [B, latent_dim]
-        )
+        self.encoder = build_encoder(latent_dim)  # same encoder as AutoEncoder
         # Weights from AutoEncoder pretraining. The head below is not in this file.
         state_dict = torch.load(encoder_path, map_location="cpu", weights_only=True)
         self.encoder.load_state_dict(state_dict)
@@ -220,6 +230,8 @@ class EncoderClassifier(pl.LightningModule):
         self.loss_fn = nn.CrossEntropyLoss()
         self.accuracy = torchmetrics.Accuracy(task="multiclass", num_classes=num_classes)
         self.f1_score = torchmetrics.F1Score(task="multiclass", num_classes=num_classes)
+        # top-5: correct if the true label is among the 5 highest scores
+        self.top5_accuracy = torchmetrics.Accuracy(task="multiclass", num_classes=num_classes, top_k=5)
 
     def train(self, mode=True):
         super().train(mode)
@@ -228,7 +240,7 @@ class EncoderClassifier(pl.LightningModule):
         return self
 
     def forward(self, x):
-        z = self.encoder(x)  # [B, 1, 28, 28] -> [B, latent_dim]
+        z = self.encoder(x)  # [B, 3, 64, 64] -> [B, latent_dim]
         return self.head(z)  # [B, latent_dim] -> [B, num_classes]
 
     def training_step(self, batch, batch_idx):
@@ -248,15 +260,16 @@ class EncoderClassifier(pl.LightningModule):
         x, y = batch
         if batch_idx % 100 == 0:
             x = x[:8]
-            grid = torchvision.utils.make_grid(x.view(-1, 1, 28, 28))
+            grid = torchvision.utils.make_grid(x, normalize=True)  # rescale to 0..1 for display
             self.logger.experiment.add_image("train_images", grid, self.global_step)
         return {"loss": loss, "scores": scores, "y": y}
 
     def validation_step(self, batch, batch_idx):
         loss, scores, y = self._common_step(batch, batch_idx)
         accuracy = self.accuracy(scores, y)
+        top5_accuracy = self.top5_accuracy(scores, y)
         self.log_dict(
-            {"val_loss": loss, "val_accuracy": accuracy},
+            {"val_loss": loss, "val_accuracy": accuracy, "val_top5_accuracy": top5_accuracy},
             on_step=False, on_epoch=True, prog_bar=True,
         )
         return loss
@@ -264,14 +277,15 @@ class EncoderClassifier(pl.LightningModule):
     def test_step(self, batch, batch_idx):
         loss, scores, y = self._common_step(batch, batch_idx)
         accuracy = self.accuracy(scores, y)
+        top5_accuracy = self.top5_accuracy(scores, y)
         self.log_dict(
-            {"test_loss": loss, "test_accuracy": accuracy},
+            {"test_loss": loss, "test_accuracy": accuracy, "test_top5_accuracy": top5_accuracy},
             on_step=False, on_epoch=True,
         )
         return loss
 
     def _common_step(self, batch, batch_idx):
-        x, y = batch  # x: [B, 1, 28, 28]
+        x, y = batch  # x: [B, 3, 64, 64]
         outputs = self.forward(x)
         loss = self.loss_fn(outputs, y)
         return loss, outputs, y
@@ -300,23 +314,17 @@ class SupervisedEncoder(pl.LightningModule):
         self.save_hyperparameters()
         self.lr = learning_rate
 
-        # Same layers, same order as AutoEncoder.encoder.
-        self.encoder = nn.Sequential(
-            nn.Conv2d(1, 32, kernel_size=3, stride=2, padding=1),  # [B, 1, 28, 28] -> [B, 32, 14, 14]
-            nn.ReLU(),  # [B, 32, 14, 14] -> [B, 32, 14, 14]
-            nn.Conv2d(32, 64, kernel_size=3, stride=2, padding=1),  # [B, 32, 14, 14] -> [B, 64, 7, 7]
-            nn.ReLU(),  # [B, 64, 7, 7] -> [B, 64, 7, 7]
-            nn.Flatten(),  # [B, 64, 7, 7] -> [B, 3136]
-            nn.Linear(64 * 7 * 7, latent_dim),  # [B, 3136] -> [B, latent_dim]
-        )
+        self.encoder = build_encoder(latent_dim)  # same encoder as AutoEncoder
         self.head = nn.Linear(latent_dim, num_classes)  # [B, latent_dim] -> [B, num_classes]
 
         self.loss_fn = nn.CrossEntropyLoss()
         self.accuracy = torchmetrics.Accuracy(task="multiclass", num_classes=num_classes)
         self.f1_score = torchmetrics.F1Score(task="multiclass", num_classes=num_classes)
+        # top-5: correct if the true label is among the 5 highest scores
+        self.top5_accuracy = torchmetrics.Accuracy(task="multiclass", num_classes=num_classes, top_k=5)
 
     def forward(self, x):
-        z = self.encoder(x)  # [B, 1, 28, 28] -> [B, latent_dim]
+        z = self.encoder(x)  # [B, 3, 64, 64] -> [B, latent_dim]
         return self.head(z)  # [B, latent_dim] -> [B, num_classes]
 
     def training_step(self, batch, batch_idx):
@@ -336,15 +344,16 @@ class SupervisedEncoder(pl.LightningModule):
         x, y = batch
         if batch_idx % 100 == 0:
             x = x[:8]
-            grid = torchvision.utils.make_grid(x.view(-1, 1, 28, 28))
+            grid = torchvision.utils.make_grid(x, normalize=True)  # rescale to 0..1 for display
             self.logger.experiment.add_image("train_images", grid, self.global_step)
         return {"loss": loss, "scores": scores, "y": y}
 
     def validation_step(self, batch, batch_idx):
         loss, scores, y = self._common_step(batch, batch_idx)
         accuracy = self.accuracy(scores, y)
+        top5_accuracy = self.top5_accuracy(scores, y)
         self.log_dict(
-            {"val_loss": loss, "val_accuracy": accuracy},
+            {"val_loss": loss, "val_accuracy": accuracy, "val_top5_accuracy": top5_accuracy},
             on_step=False, on_epoch=True, prog_bar=True,
         )
         return loss
@@ -352,14 +361,15 @@ class SupervisedEncoder(pl.LightningModule):
     def test_step(self, batch, batch_idx):
         loss, scores, y = self._common_step(batch, batch_idx)
         accuracy = self.accuracy(scores, y)
+        top5_accuracy = self.top5_accuracy(scores, y)
         self.log_dict(
-            {"test_loss": loss, "test_accuracy": accuracy},
+            {"test_loss": loss, "test_accuracy": accuracy, "test_top5_accuracy": top5_accuracy},
             on_step=False, on_epoch=True,
         )
         return loss
 
     def _common_step(self, batch, batch_idx):
-        x, y = batch  # x: [B, 1, 28, 28]
+        x, y = batch  # x: [B, 3, 64, 64]
         outputs = self.forward(x)
         loss = self.loss_fn(outputs, y)
         return loss, outputs, y
@@ -390,15 +400,7 @@ class SimCLR(pl.LightningModule):
         self.margin = margin
         self.loss_name = loss_name
 
-        # Same layers, same order as AutoEncoder.encoder.
-        self.encoder = nn.Sequential(
-            nn.Conv2d(1, 32, kernel_size=3, stride=2, padding=1),  # [B, 1, 28, 28] -> [B, 32, 14, 14]
-            nn.ReLU(),  # [B, 32, 14, 14] -> [B, 32, 14, 14]
-            nn.Conv2d(32, 64, kernel_size=3, stride=2, padding=1),  # [B, 32, 14, 14] -> [B, 64, 7, 7]
-            nn.ReLU(),  # [B, 64, 7, 7] -> [B, 64, 7, 7]
-            nn.Flatten(),  # [B, 64, 7, 7] -> [B, 3136]
-            nn.Linear(64 * 7 * 7, latent_dim),  # [B, 3136] -> [B, latent_dim]
-        )
+        self.encoder = build_encoder(latent_dim)  # same encoder as AutoEncoder
         # g(h): Linear -> ReLU -> Linear, with a 4x wider hidden layer.
         self.projector = nn.Sequential(
             nn.Linear(latent_dim, 4 * projector_dim),  # [B, latent_dim] -> [B, 4 * projector_dim]
@@ -420,11 +422,11 @@ class SimCLR(pl.LightningModule):
         return self._common_step(batch, "test")
 
     def _common_step(self, batch, mode):
-        (xi, xj), _ = batch  # two augmented views, each [B, 1, 28, 28]; the label is unused
+        (xi, xj), _ = batch  # two augmented views, each [B, 3, 64, 64]; the label is unused
 
         # representations
-        h1 = self.encoder(xi)  # [B, 1, 28, 28] -> [B, latent_dim]
-        h2 = self.encoder(xj)  # [B, 1, 28, 28] -> [B, latent_dim]
+        h1 = self.encoder(xi)  # [B, 3, 64, 64] -> [B, latent_dim]
+        h2 = self.encoder(xj)  # [B, 3, 64, 64] -> [B, latent_dim]
 
         z1 = self.projector(h1)  # [B, latent_dim] -> [B, projector_dim]
         z2 = self.projector(h2)  # [B, latent_dim] -> [B, projector_dim]
@@ -498,7 +500,7 @@ class SimCLR(pl.LightningModule):
             return
         n = min(8, xi.size(0))
         images = torch.cat([xi[:n], xj[:n]]).detach().float().cpu()
-        grid = torchvision.utils.make_grid(images, nrow=n)
+        grid = torchvision.utils.make_grid(images, nrow=n, normalize=True)
         self.logger.experiment.add_image("contrastive_views", grid, self.global_step)
 
     def configure_optimizers(self):

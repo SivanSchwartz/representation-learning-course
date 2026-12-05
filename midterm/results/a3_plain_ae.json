@@ -1,0 +1,86 @@
+{
+  "config": {
+    "NOISE_STD": 0.0,
+    "LATENT_DIM": 128,
+    "LEARNING_RATE": 0.001,
+    "BATCH_SIZE": 256,
+    "NUM_EPOCHS": 100
+  },
+  "pretrain tiny 1.0": {
+    "val_loss": 0.19703902304172516,
+    "test_loss": 0.19528082013130188,
+    "epochs": 100
+  },
+  "knn tiny 1.0": {
+    "knn_val_accuracy": 0.07169999927282333,
+    "knn_test_accuracy": 0.07449999451637268
+  },
+  "robustness tiny 1.0": {
+    "noise_0": 0.07449999451637268,
+    "noise_0.25": 0.07429999858140945,
+    "noise_0.5": 0.07339999824762344,
+    "noise_1.0": 0.06830000132322311,
+    "mask_0": 0.07449999451637268,
+    "mask_16": 0.06769999861717224,
+    "mask_32": 0.051899999380111694,
+    "mask_48": 0.026399999856948853
+  },
+  "linear_probe tiny 1.0": {
+    "val_loss": 4.761870384216309,
+    "val_accuracy": 0.07079999893903732,
+    "val_top5_accuracy": 0.2029999941587448,
+    "test_loss": 4.7623491287231445,
+    "test_accuracy": 0.0731000006198883,
+    "test_top5_accuracy": 0.20170000195503235,
+    "epochs": 11
+  },
+  "finetune tiny 0.01": {
+    "val_loss": 5.322145938873291,
+    "val_accuracy": 0.007400000002235174,
+    "val_top5_accuracy": 0.03290000185370445,
+    "test_loss": 5.327462673187256,
+    "test_accuracy": 0.00860000029206276,
+    "test_top5_accuracy": 0.037300001829862595,
+    "epochs": 18
+  },
+  "finetune tiny 0.1": {
+    "val_loss": 4.926858901977539,
+    "val_accuracy": 0.06289999932050705,
+    "val_top5_accuracy": 0.18330000340938568,
+    "test_loss": 4.92526388168335,
+    "test_accuracy": 0.0568000003695488,
+    "test_top5_accuracy": 0.17640000581741333,
+    "epochs": 21
+  },
+  "finetune tiny 1.0": {
+    "val_loss": 3.855745315551758,
+    "val_accuracy": 0.19840000569820404,
+    "val_top5_accuracy": 0.4189999997615814,
+    "test_loss": 3.867900848388672,
+    "test_accuracy": 0.1923999935388565,
+    "test_top5_accuracy": 0.41110000014305115,
+    "epochs": 28
+  },
+  "knn cifar100 1.0": {
+    "knn_val_accuracy": 0.202799990773201,
+    "knn_test_accuracy": 0.20309999585151672
+  },
+  "linear_probe cifar100 1.0": {
+    "val_loss": 3.6182801723480225,
+    "val_accuracy": 0.18299999833106995,
+    "val_top5_accuracy": 0.4189999997615814,
+    "test_loss": 3.6483235359191895,
+    "test_accuracy": 0.1876000016927719,
+    "test_top5_accuracy": 0.41449999809265137,
+    "epochs": 24
+  },
+  "finetune cifar100 1.0": {
+    "val_loss": 2.853431224822998,
+    "val_accuracy": 0.33660000562667847,
+    "val_top5_accuracy": 0.621399998664856,
+    "test_loss": 2.8561906814575195,
+    "test_accuracy": 0.3269999921321869,
+    "test_top5_accuracy": 0.6133000254631042,
+    "epochs": 36
+  }
+}

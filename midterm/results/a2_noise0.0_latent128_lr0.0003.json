@@ -1,0 +1,18 @@
+{
+  "config": {
+    "NOISE_STD": 0.0,
+    "LATENT_DIM": 128,
+    "LEARNING_RATE": 0.0003,
+    "BATCH_SIZE": 256,
+    "NUM_EPOCHS": 30
+  },
+  "pretrain tiny 1.0": {
+    "val_loss": 0.19983604550361633,
+    "test_loss": 0.19808131456375122,
+    "epochs": 30
+  },
+  "knn tiny 1.0": {
+    "knn_val_accuracy": 0.059699997305870056,
+    "knn_test_accuracy": 0.05849999934434891
+  }
+}
