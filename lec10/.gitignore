@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+
+dataset/
+tb_logs/
+*.ckpt
+*.pt
+results/
+figures/
+weights/
+
+.DS_Store
